@@ -1,0 +1,6 @@
+{
+  "name": "Sodi Finder",
+  "description": "Find the best live 12-pack soda deals at grocery stores nearest to your current location.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
