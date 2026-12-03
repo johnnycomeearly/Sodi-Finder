@@ -172,12 +172,13 @@ async function startServer() {
 
   app.post('/api/deals', async (req: Request, res: Response) => {
     try {
-      const { stores, locationLabel, lat, lng, forceRefresh } = req.body as {
+      const { stores, locationLabel, lat, lng, forceRefresh, sodaQuery } = req.body as {
         stores?: IncomingStore[];
         locationLabel?: string;
         lat?: number;
         lng?: number;
         forceRefresh?: boolean;
+        sodaQuery?: string;
       };
 
       if (!Array.isArray(stores) || stores.length === 0) {
@@ -192,6 +193,11 @@ async function startServer() {
         return res.status(400).json({ error: 'Valid store names are required.' });
       }
 
+      const safeSodaQuery =
+        typeof sodaQuery === 'string'
+          ? sodaQuery.replace(/[\r\n]+/g, ' ').trim().slice(0, 60)
+          : '';
+
       // Deduplicate chain names so Search Grounding queries stay focused and fast
       const uniqueChainNames = Array.from(
         new Set(safeStores.map((s) => normalizeStoreChainName(s.name)))
@@ -204,7 +210,9 @@ async function startServer() {
             ? `${lat.toFixed(2)}, ${lng.toFixed(2)}`
             : 'United States';
 
-      const cacheKey = `v2::${safeLocation.toLowerCase()}::${uniqueChainNames
+      const cacheKey = `v2::${safeLocation.toLowerCase()}::${
+        safeSodaQuery ? `soda=${safeSodaQuery.toLowerCase()}::` : ''
+      }${uniqueChainNames
         .map((c) => c.toLowerCase())
         .sort()
         .join('|')}`;
@@ -231,13 +239,18 @@ async function startServer() {
         year: 'numeric',
       });
 
+      const targetSodaInstruction = safeSodaQuery
+        ? `A shopper in ${safeLocation} is specifically searching for the BEST current deals on 12-pack (12 oz cans) of "${safeSodaQuery}".
+Only return deals at the listed stores that explicitly apply to "${safeSodaQuery}" (including brand-family BOGO, Buy X Get Y, Mix & Match, multi-buy, or everyday single-pack deals that cover "${safeSodaQuery}"). Always include "${safeSodaQuery}" in eligibleBrands for every deal returned.`
+        : `A shopper in ${safeLocation} is looking for the BEST current deals on 12-pack (12 oz cans) sodas of ANY brand (Coca-Cola, Diet Coke, Coke Zero, Sprite, Fanta, Pepsi, Diet Pepsi, Mountain Dew, Starry, Dr Pepper, 7UP, Canada Dry, A&W, Sunkist, store brands like Kroger Big K, Safeway Signature Select, Walmart Great Value, Target Good & Gather, Aldi Summit, etc.).`;
+
       const prompt = `Today is ${todayStr}.
-A shopper in ${safeLocation} is looking for the BEST current deals on 12-pack (12 oz cans) sodas of ANY brand (Coca-Cola, Diet Coke, Coke Zero, Sprite, Fanta, Pepsi, Diet Pepsi, Mountain Dew, Starry, Dr Pepper, 7UP, Canada Dry, A&W, Sunkist, store brands like Kroger Big K, Safeway Signature Select, Walmart Great Value, Target Good & Gather, Aldi Summit, etc.).
+${targetSodaInstruction}
 
 Here are the exact nearby grocery store chains found near the user:
 ${uniqueChainNames.map((name, i) => `${i + 1}. ${name}`).join('\n')}
 
-Use Google Search to check this week's grocery weekly ads, circulars, and current online retail pricing for 12-pack (12 oz) canned soda at these specific chains in ${safeLocation}.
+Use Google Search to check this week's grocery weekly ads, circulars, and current online retail pricing for 12-pack (12 oz) canned ${safeSodaQuery ? `"${safeSodaQuery}"` : 'soda'} at these specific chains in ${safeLocation}.
 Pay special attention to BOGO and related multi-pack promotions, including:
 - Buy 1 Get 1 Free (BOGO)
 - Buy 1 Get 1 50% Off (BOGO 50% Off)
@@ -428,6 +441,7 @@ Important accuracy rules:
           sources: Array.from(sourcesMap.values()).slice(0, 8),
           fetchedAt: new Date().toISOString(),
           groundingLimited,
+          ...(safeSodaQuery ? { sodaQuery: safeSodaQuery } : {}),
         };
 
         dealsCache.set(cacheKey, {

@@ -31,7 +31,7 @@ export const DealFeedCard: React.FC<DealFeedCardProps> = ({
 
   return (
     <article
-      className={`rounded-2xl bg-white border transition-colors ${
+      className={`rounded-2xl bg-white border transition-colors overflow-hidden ${
         isSelected
           ? 'border-slate-900 ring-1 ring-slate-900/10'
           : 'border-slate-200 hover:border-slate-300'
@@ -40,13 +40,13 @@ export const DealFeedCard: React.FC<DealFeedCardProps> = ({
       <button
         type="button"
         onClick={onSelect}
-        className="w-full text-left p-4 block focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600 rounded-2xl"
+        className="w-full text-left p-3.5 sm:p-4 block focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600 rounded-2xl"
       >
         {/* Top Row: Store + Distance | Price */}
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 text-xs text-slate-500">
-              <span className="font-mono font-semibold text-slate-400 tabular-nums">
+        <div className="flex items-start justify-between gap-2.5 sm:gap-3">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5 text-xs text-slate-500 min-w-0">
+              <span className="font-mono font-semibold text-slate-400 tabular-nums shrink-0">
                 {String(rank).padStart(2, '0')}
               </span>
               <span className="font-semibold text-slate-900 truncate">{store.name}</span>

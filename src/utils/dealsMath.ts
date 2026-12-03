@@ -296,6 +296,118 @@ export function matchesPromoFilter(deal: SodaDeal, filter: PromoFilter): boolean
   return true;
 }
 
+function normalizeSodaText(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/['’]/g, '')
+    .replace(/[^a-z0-9+&]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const SODA_QUERY_EXPANSIONS: Array<{ pattern: RegExp; synonyms: string[] }> = [
+  { pattern: /\b(mtn|mt)\s*dew\b/g, synonyms: ['mountain dew', 'mtn dew'] },
+  { pattern: /\bmountain\s*dew\b/g, synonyms: ['mountain dew', 'mtn dew'] },
+  { pattern: /\bcoke\b/g, synonyms: ['coke', 'coca cola'] },
+  { pattern: /\bcoca\s*cola\b/g, synonyms: ['coca cola', 'coke'] },
+  { pattern: /\bdr\s*p(epper)?\b/g, synonyms: ['dr pepper'] },
+  { pattern: /\b(7\s*up|seven\s*up)\b/g, synonyms: ['7up', '7 up'] },
+  { pattern: /\ba\s*&\s*w\b/g, synonyms: ['a&w', 'root beer'] },
+  { pattern: /\broot\s*beer\b/g, synonyms: ['root beer', 'a&w', 'barqs', 'mug'] },
+  { pattern: /\bginger\s*ale\b/g, synonyms: ['ginger ale', 'canada dry', 'schweppes', 'seagrams', 'vernors'] },
+  { pattern: /\borange\b/g, synonyms: ['orange', 'fanta', 'sunkist', 'crush'] },
+  { pattern: /\blemon\s*lime\b/g, synonyms: ['lemon lime', 'sprite', '7up', 'starry'] },
+  { pattern: /\bcola\b/g, synonyms: ['cola', 'coca cola', 'coke', 'pepsi', 'rc'] },
+  { pattern: /\bsugar\s*free\b/g, synonyms: ['zero', 'diet', 'sugar free'] },
+];
+
+export function matchesSodaSearch(deal: SodaDeal, rawQuery: string): boolean {
+  const query = normalizeSodaText(rawQuery);
+  if (!query) return true;
+
+  const baseParts = [
+    ...deal.eligibleBrands,
+    deal.brandGroup,
+    deal.headline,
+    deal.couponNote,
+  ];
+
+  const baseCorpus = normalizeSodaText(baseParts.join(' '));
+
+  // Enrich corpus with implied flavor/category keywords from listed eligible brands
+  const extraTags: string[] = [];
+  if (deal.isZeroSugarIncluded || /\b(zero|diet)\b/.test(baseCorpus)) {
+    extraTags.push('zero', 'zero sugar', 'diet', 'sugar free');
+  }
+  if (/\b(coca cola|coke)\b/.test(baseCorpus)) {
+    extraTags.push('coke', 'coca cola', 'cola');
+  }
+  if (/\bpepsi\b/.test(baseCorpus)) {
+    extraTags.push('pepsi', 'cola');
+  }
+  if (/\b(mountain dew|mtn dew)\b/.test(baseCorpus)) {
+    extraTags.push('mountain dew', 'mtn dew', 'dew');
+  }
+  if (/\b(a&w|barqs|mug|root beer)\b/.test(baseCorpus)) {
+    extraTags.push('root beer');
+  }
+  if (/\b(canada dry|schweppes|seagrams|vernors|ginger ale)\b/.test(baseCorpus)) {
+    extraTags.push('ginger ale');
+  }
+  if (/\b(fanta|sunkist|crush)\b/.test(baseCorpus)) {
+    extraTags.push('orange');
+  }
+  if (/\b(sprite|7up|starry)\b/.test(baseCorpus)) {
+    extraTags.push('lemon lime');
+  }
+
+  const enrichedCorpus = `${baseCorpus} ${extraTags.join(' ')}`;
+  const enrichedCompact = enrichedCorpus.replace(/\s+/g, '');
+
+  // Direct phrase match
+  if (
+    enrichedCorpus.includes(query) ||
+    (query.length >= 3 && enrichedCompact.includes(query.replace(/\s+/g, '')))
+  ) {
+    return true;
+  }
+
+  // Check synonym expansions for known soda nicknames & categories
+  let remainingQuery = query;
+  const requiredAnyOfGroups: string[][] = [];
+
+  for (const rule of SODA_QUERY_EXPANSIONS) {
+    if (rule.pattern.test(remainingQuery)) {
+      requiredAnyOfGroups.push(rule.synonyms);
+      remainingQuery = remainingQuery.replace(rule.pattern, ' ').replace(/\s+/g, ' ').trim();
+    }
+  }
+
+  const leftoverTokens = remainingQuery
+    .split(' ')
+    .filter((t) => t.length > 0 && !['soda', 'sodi', 'pop', '12', 'pack', '12pk', 'cans'].includes(t));
+
+  for (const token of leftoverTokens) {
+    if (token === 'zero' || token === 'diet') {
+      requiredAnyOfGroups.push(['zero', 'diet']);
+    } else {
+      requiredAnyOfGroups.push([token]);
+    }
+  }
+
+  if (requiredAnyOfGroups.length === 0) {
+    return true;
+  }
+
+  return requiredAnyOfGroups.every((group) =>
+    group.some(
+      (term) =>
+        enrichedCorpus.includes(term) ||
+        (term.length >= 3 && enrichedCompact.includes(term.replace(/\s+/g, '')))
+    )
+  );
+}
+
 export function extractCityStateFromAddresses(addresses: string[]): string | null {
   for (const addr of addresses) {
     const match = addr.match(/,\s*([^,]+),\s*([A-Z]{2})\s*\d{0,5}/);

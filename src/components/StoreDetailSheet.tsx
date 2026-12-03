@@ -134,7 +134,7 @@ export const StoreDetailSheet: React.FC<StoreDetailSheetProps> = ({
         </div>
 
         {/* Scrollable Body */}
-        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
+        <div className="flex-1 overflow-y-auto overflow-x-hidden px-4 sm:px-5 py-4 space-y-5">
           {store.deals.length === 0 ? (
             <div className="py-8 text-center">
               <p className="text-sm font-semibold text-slate-900">
@@ -247,7 +247,7 @@ export const StoreDetailSheet: React.FC<StoreDetailSheetProps> = ({
 
                   {/* Quick-Tap Bundle Presets (e.g. 1 pk, 2 pks BOGO, 4 pks 2× BOGO) */}
                   {presets.length > 0 && (
-                    <div className="mt-3 grid grid-cols-4 gap-1.5">
+                    <div className="mt-3 flex flex-wrap gap-1.5">
                       {presets.map((preset) => {
                         const isActive = packQty === preset.qty;
                         return (
@@ -255,7 +255,7 @@ export const StoreDetailSheet: React.FC<StoreDetailSheetProps> = ({
                             key={preset.qty}
                             type="button"
                             onClick={() => setPackQty(preset.qty)}
-                            className={`min-h-[38px] px-2 py-1 rounded-xl text-xs font-semibold transition-all whitespace-nowrap ${
+                            className={`flex-1 min-w-[72px] min-h-[38px] px-2 py-1 rounded-xl text-xs font-semibold transition-all whitespace-nowrap truncate ${
                               isActive
                                 ? 'bg-slate-900 text-white'
                                 : 'bg-white border border-slate-200 text-slate-700 hover:border-slate-300'

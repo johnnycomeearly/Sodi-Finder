@@ -78,6 +78,7 @@ export interface DealsApiResponse {
   fetchedAt: string;
   cached?: boolean;
   groundingLimited?: boolean;
+  sodaQuery?: string;
 }
 
 export interface RunListItem {

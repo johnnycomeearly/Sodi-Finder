@@ -40,7 +40,7 @@ export const RunListView: React.FC<RunListViewProps> = ({
         <div className="w-12 h-12 rounded-2xl bg-slate-100 text-slate-500 flex items-center justify-center mx-auto">
           <ShoppingBag className="w-6 h-6" aria-hidden="true" />
         </div>
-        <h2 className="mt-4 text-lg font-bold text-slate-900">Your soda run list is empty</h2>
+        <h2 className="mt-4 text-lg font-bold text-slate-900">Your Sodi run list is empty</h2>
         <p className="mt-1.5 text-sm text-slate-500 max-w-xs mx-auto leading-relaxed">
           Tap any nearby grocery deal to compare BOGO checkout math and save packs for your trip.
         </p>

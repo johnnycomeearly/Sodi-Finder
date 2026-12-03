@@ -10,8 +10,10 @@ import {
   MapPin,
   Navigation,
   RefreshCw,
+  Search,
   ShoppingBag,
   Tag,
+  X,
 } from 'lucide-react';
 import { DealFeedCard } from './components/DealFeedCard';
 import { DealsMap } from './components/DealsMap';
@@ -45,6 +47,7 @@ import {
   getShortAddress,
   matchesBrandFilter,
   matchesPromoFilter,
+  matchesSodaSearch,
 } from './utils/dealsMath';
 
 const MAPS_API_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined;
@@ -72,12 +75,6 @@ const SORT_MODES: { id: SortMode; label: string }[] = [
   { id: 'best_price', label: 'Lowest Price' },
   { id: 'nearest', label: 'Nearest' },
   { id: 'biggest_savings', label: 'Biggest % Off' },
-];
-
-const QUICK_FALLBACK_CITIES: UserCoords[] = [
-  { lat: 30.2672, lng: -97.7431, label: 'Austin, TX', source: 'search' },
-  { lat: 41.8781, lng: -87.6298, label: 'Chicago, IL', source: 'search' },
-  { lat: 37.3382, lng: -121.8863, label: 'San Jose, CA', source: 'search' },
 ];
 
 type MobileTab = 'deals' | 'map' | 'list';
@@ -122,7 +119,7 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-dvh flex flex-col bg-[#F8F9FA] text-[#0F172A]">
+    <div className="min-h-dvh w-full max-w-full overflow-x-clip flex flex-col bg-[#F8F9FA] text-[#0F172A]">
       {quotaExceeded && (
         <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
           <span>
@@ -183,11 +180,25 @@ const SodiFinderWorkspace: React.FC = () => {
   const [sortMode, setSortMode] = useState<SortMode>('best_price');
   const [activeTab, setActiveTab] = useState<MobileTab>('deals');
 
+  const [sodaSearchInput, setSodaSearchInput] = useState('');
+  const [activeSodaSearch, setActiveSodaSearch] = useState<string | null>(null);
+  const [targetedRawDeals, setTargetedRawDeals] = useState<Omit<SodaDeal, 'id'>[]>([]);
+  const [targetedDealMeta, setTargetedDealMeta] = useState<{
+    asOfDate: string;
+    regionSummary: string;
+    sources: GroundingSource[];
+    fetchedAt: string;
+    groundingLimited?: boolean;
+  } | null>(null);
+  const [isSearchingSpecificSoda, setIsSearchingSpecificSoda] = useState(false);
+  const [specificSodaError, setSpecificSodaError] = useState<string | null>(null);
+
   const [selectedStoreId, setSelectedStoreId] = useState<string | null>(null);
   const [isLocationPickerOpen, setIsLocationPickerOpen] = useState(false);
   const [runList, setRunList] = useState<RunListItem[]>(loadRunList);
 
   const dealsAbortRef = useRef<AbortController | null>(null);
+  const specificSodaAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     try {
@@ -346,6 +357,124 @@ const SodiFinderWorkspace: React.FC = () => {
     []
   );
 
+  const fetchSpecificSodaDeals = useCallback(
+    async (rawQuery: string, forceRefresh = false) => {
+      const cleaned = rawQuery.trim();
+      if (!cleaned || !userCoords || nearbyStores.length === 0) return;
+
+      const resolvedRegionLabel = dealMeta?.regionSummary || userCoords.label;
+      const cacheKey = `${DEALS_CACHE_PREFIX}soda=${cleaned.toLowerCase()}::${resolvedRegionLabel.toLowerCase()}::${nearbyStores
+        .map((s) => s.name.toLowerCase())
+        .slice(0, 8)
+        .sort()
+        .join('|')}`;
+
+      setBrandFilter('all');
+      setSpecificSodaError(null);
+
+      if (!forceRefresh) {
+        try {
+          const cachedRaw = localStorage.getItem(cacheKey);
+          if (cachedRaw) {
+            const parsedCache = JSON.parse(cachedRaw) as {
+              expiresAt: number;
+              data: DealsApiResponse;
+            };
+            if (parsedCache.expiresAt > Date.now() && Array.isArray(parsedCache.data?.deals)) {
+              setActiveSodaSearch(cleaned);
+              setTargetedRawDeals(parsedCache.data.deals);
+              setTargetedDealMeta({
+                asOfDate: parsedCache.data.asOfDate,
+                regionSummary: parsedCache.data.regionSummary,
+                sources: Array.isArray(parsedCache.data.sources) ? parsedCache.data.sources : [],
+                fetchedAt: parsedCache.data.fetchedAt,
+                groundingLimited: Boolean(parsedCache.data.groundingLimited),
+              });
+              return;
+            }
+          }
+        } catch {
+          // Ignore malformed cache entries
+        }
+      }
+
+      specificSodaAbortRef.current?.abort();
+      const controller = new AbortController();
+      specificSodaAbortRef.current = controller;
+
+      setIsSearchingSpecificSoda(true);
+      setActiveSodaSearch(cleaned);
+
+      try {
+        const res = await fetch('/api/deals', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            stores: nearbyStores.map((s) => ({
+              name: s.name,
+              address: s.address,
+              distanceMiles: s.distanceMiles,
+            })),
+            locationLabel: resolvedRegionLabel,
+            lat: userCoords.lat,
+            lng: userCoords.lng,
+            forceRefresh,
+            sodaQuery: cleaned,
+          }),
+        });
+
+        const data = (await res.json()) as DealsApiResponse & { error?: string };
+        if (!res.ok) {
+          throw new Error(data.error || `Deal search failed (${res.status})`);
+        }
+
+        setTargetedRawDeals(Array.isArray(data.deals) ? data.deals : []);
+        setTargetedDealMeta({
+          asOfDate: data.asOfDate,
+          regionSummary: data.regionSummary,
+          sources: Array.isArray(data.sources) ? data.sources : [],
+          fetchedAt: data.fetchedAt,
+          groundingLimited: Boolean(data.groundingLimited),
+        });
+
+        try {
+          localStorage.setItem(
+            cacheKey,
+            JSON.stringify({
+              expiresAt: Date.now() + CLIENT_DEALS_TTL_MS,
+              data,
+            })
+          );
+        } catch {
+          // Ignore localStorage quota errors
+        }
+      } catch (err: unknown) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        setSpecificSodaError(
+          err instanceof Error
+            ? err.message
+            : `Unable to look up deals for "${cleaned}" right now.`
+        );
+      } finally {
+        if (!controller.signal.aborted) {
+          setIsSearchingSpecificSoda(false);
+        }
+      }
+    },
+    [userCoords, nearbyStores, dealMeta?.regionSummary]
+  );
+
+  const clearSodaSearch = useCallback(() => {
+    specificSodaAbortRef.current?.abort();
+    setSodaSearchInput('');
+    setActiveSodaSearch(null);
+    setTargetedRawDeals([]);
+    setTargetedDealMeta(null);
+    setSpecificSodaError(null);
+    setIsSearchingSpecificSoda(false);
+  }, []);
+
   // Query real nearby grocery stores via Places API (New) Place.searchNearby
   useEffect(() => {
     if (!userCoords || !placesLib || !geometryLib) return;
@@ -358,6 +487,12 @@ const SodiFinderWorkspace: React.FC = () => {
       setStoresError(null);
       setRawDeals([]);
       setSelectedStoreId(null);
+      specificSodaAbortRef.current?.abort();
+      setActiveSodaSearch(null);
+      setTargetedRawDeals([]);
+      setTargetedDealMeta(null);
+      setSpecificSodaError(null);
+      setIsSearchingSpecificSoda(false);
 
       try {
         const { Place, SearchNearbyRankPreference } = placesLib;
@@ -461,13 +596,22 @@ const SodiFinderWorkspace: React.FC = () => {
     };
   }, [userCoords?.lat, userCoords?.lng, radiusMiles, placesLib, geometryLib, fetchLiveDeals]);
 
+  const trimmedSearchQuery = sodaSearchInput.trim();
+  const isUsingTargetedResults = Boolean(
+    activeSodaSearch && activeSodaSearch.toLowerCase() === trimmedSearchQuery.toLowerCase()
+  );
+  const activeRawDeals = isUsingTargetedResults ? targetedRawDeals : rawDeals;
+  const activeDealMeta = isUsingTargetedResults ? targetedDealMeta ?? dealMeta : dealMeta;
+  const isAnyDealsLoading = isLoadingDeals || isSearchingSpecificSoda;
+  const activeDealsError = isUsingTargetedResults ? specificSodaError : dealsError;
+
   // Attach matched live deals to real nearby Google Maps stores
   const storesWithDeals: StoreWithDeals[] = useMemo(
-    () => attachDealsToStores(nearbyStores, rawDeals),
-    [nearbyStores, rawDeals]
+    () => attachDealsToStores(nearbyStores, activeRawDeals),
+    [nearbyStores, activeRawDeals]
   );
 
-  // Count available deals per promo category (within active brand filter) so BOGO/Multi-Buy counts are visible
+  // Count available deals per promo category (within active brand & soda search filter)
   const promoCounts = useMemo(() => {
     const counts: Record<PromoFilter, number> = {
       all: 0,
@@ -476,8 +620,14 @@ const SodiFinderWorkspace: React.FC = () => {
       single_pack: 0,
     };
     for (const store of storesWithDeals) {
-      const brandMatched = store.deals.filter((d) => matchesBrandFilter(d, brandFilter));
-      brandMatched.slice(0, 3).forEach((deal) => {
+      const matched = store.deals.filter((d) => {
+        if (!matchesBrandFilter(d, brandFilter)) return false;
+        if (!isUsingTargetedResults && trimmedSearchQuery && !matchesSodaSearch(d, trimmedSearchQuery)) {
+          return false;
+        }
+        return true;
+      });
+      matched.slice(0, 3).forEach((deal) => {
         counts.all += 1;
         if (deal.promoType === 'bogo') counts.bogo += 1;
         if (deal.promoType === 'multi_buy') counts.multi_buy += 1;
@@ -485,7 +635,7 @@ const SodiFinderWorkspace: React.FC = () => {
       });
     }
     return counts;
-  }, [storesWithDeals, brandFilter]);
+  }, [storesWithDeals, brandFilter, trimmedSearchQuery, isUsingTargetedResults]);
 
   // Build filtered & sorted feed rows
   const rankedDeals: FlattenedDealRow[] = useMemo(() => {
@@ -495,6 +645,13 @@ const SodiFinderWorkspace: React.FC = () => {
       const matching = store.deals.filter((deal) => {
         if (!matchesBrandFilter(deal, brandFilter)) return false;
         if (!matchesPromoFilter(deal, promoFilter)) return false;
+        if (
+          !isUsingTargetedResults &&
+          trimmedSearchQuery &&
+          !matchesSodaSearch(deal, trimmedSearchQuery)
+        ) {
+          return false;
+        }
         return true;
       });
 
@@ -523,14 +680,28 @@ const SodiFinderWorkspace: React.FC = () => {
     });
 
     return rows;
-  }, [storesWithDeals, brandFilter, promoFilter, sortMode]);
+  }, [
+    storesWithDeals,
+    brandFilter,
+    promoFilter,
+    sortMode,
+    trimmedSearchQuery,
+    isUsingTargetedResults,
+  ]);
 
-  // Filter stores for map markers so map prices reflect the active brand and promo filters
+  // Filter stores for map markers so map prices reflect active search, brand, and promo filters
   const mapStores: StoreWithDeals[] = useMemo(() => {
     return storesWithDeals.map((store) => {
       const matching = store.deals.filter((deal) => {
         if (!matchesBrandFilter(deal, brandFilter)) return false;
         if (!matchesPromoFilter(deal, promoFilter)) return false;
+        if (
+          !isUsingTargetedResults &&
+          trimmedSearchQuery &&
+          !matchesSodaSearch(deal, trimmedSearchQuery)
+        ) {
+          return false;
+        }
         return true;
       });
       return {
@@ -539,14 +710,14 @@ const SodiFinderWorkspace: React.FC = () => {
         bestDeal: matching[0] ?? null,
       };
     });
-  }, [storesWithDeals, brandFilter, promoFilter]);
+  }, [storesWithDeals, brandFilter, promoFilter, trimmedSearchQuery, isUsingTargetedResults]);
 
   const topDealRow = rankedDeals[0] ?? null;
   const bestOverallStoreId = topDealRow?.store.id ?? null;
 
   const selectedStore = useMemo(
-    () => storesWithDeals.find((s) => s.id === selectedStoreId) ?? null,
-    [storesWithDeals, selectedStoreId]
+    () => mapStores.find((s) => s.id === selectedStoreId) ?? null,
+    [mapStores, selectedStoreId]
   );
 
   const savedDealIds = useMemo(() => {
@@ -604,8 +775,20 @@ const SodiFinderWorkspace: React.FC = () => {
       requestGPS();
       return;
     }
+    if (isUsingTargetedResults && activeSodaSearch) {
+      void fetchSpecificSodaDeals(activeSodaSearch, true);
+      return;
+    }
     void fetchLiveDeals(nearbyStores, userCoords, userCoords.label, true);
-  }, [userCoords, nearbyStores, fetchLiveDeals, requestGPS]);
+  }, [
+    userCoords,
+    nearbyStores,
+    fetchLiveDeals,
+    requestGPS,
+    isUsingTargetedResults,
+    activeSodaSearch,
+    fetchSpecificSodaDeals,
+  ]);
 
   const runListPackCount = useMemo(
     () => runList.reduce((sum, item) => sum + item.quantity, 0),
@@ -613,9 +796,9 @@ const SodiFinderWorkspace: React.FC = () => {
   );
 
   return (
-    <div className="flex flex-col min-h-dvh lg:h-dvh lg:overflow-hidden">
+    <div className="flex flex-col min-h-dvh w-full max-w-full overflow-x-clip lg:h-dvh lg:overflow-hidden">
       {/* Compact Sticky Top Bar (52px mobile, 56px desktop — keeps mobile sticky chrome <= 15%) */}
-      <header className="sticky top-0 z-30 h-[52px] lg:h-[56px] px-4 lg:px-6 bg-white/95 backdrop-blur-md border-b border-slate-200 flex items-center justify-between gap-4 shrink-0">
+      <header className="sticky top-0 z-30 h-[52px] lg:h-[56px] w-full max-w-full px-3 sm:px-4 lg:px-6 bg-white/95 backdrop-blur-md border-b border-slate-200 flex items-center justify-between gap-2 sm:gap-4 shrink-0">
         {/* Zone 1: Single Brand Wordmark */}
         <a
           href="/"
@@ -624,17 +807,17 @@ const SodiFinderWorkspace: React.FC = () => {
             setActiveTab('deals');
             setSelectedStoreId(null);
           }}
-          className="font-display text-lg font-extrabold tracking-tight text-slate-950 whitespace-nowrap shrink-0"
+          className="font-display text-base sm:text-lg font-extrabold tracking-tight text-slate-950 whitespace-nowrap shrink-0"
         >
           Sodi <span className="text-red-600">Finder</span>
         </a>
 
         {/* Zone 2: Location Selector (Mobile & Desktop) + Desktop Nav Links */}
-        <div className="flex items-center gap-6 min-w-0">
+        <div className="flex flex-1 lg:flex-none items-center justify-center lg:justify-start gap-2 lg:gap-6 min-w-0">
           <button
             type="button"
             onClick={() => setIsLocationPickerOpen(true)}
-            className="min-h-[40px] max-w-[190px] sm:max-w-[260px] px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200/80 text-xs font-semibold text-slate-800 inline-flex items-center gap-1.5 transition-colors truncate"
+            className="min-h-[38px] sm:min-h-[40px] max-w-full sm:max-w-[260px] px-2 sm:px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200/80 text-xs font-semibold text-slate-800 inline-flex items-center gap-1 sm:gap-1.5 transition-colors min-w-0"
           >
             <MapPin className="w-3.5 h-3.5 text-red-600 shrink-0" aria-hidden="true" />
             <span className="truncate">
@@ -669,7 +852,7 @@ const SodiFinderWorkspace: React.FC = () => {
             <button
               type="button"
               onClick={handleRefresh}
-              disabled={isLoadingDeals || isLoadingStores}
+              disabled={isAnyDealsLoading || isLoadingStores}
               className="whitespace-nowrap shrink-0 hover:text-slate-950 transition-colors disabled:opacity-50"
             >
               Refresh Prices
@@ -678,16 +861,16 @@ const SodiFinderWorkspace: React.FC = () => {
         </div>
 
         {/* Zone 3: Single Primary Action */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1 sm:gap-2 shrink-0">
           <button
             type="button"
             onClick={handleRefresh}
-            disabled={isLoadingDeals || isLoadingStores}
+            disabled={isAnyDealsLoading || isLoadingStores}
             aria-label="Refresh nearby deals"
-            className="lg:hidden min-h-[40px] min-w-[40px] rounded-xl text-slate-600 hover:text-slate-950 hover:bg-slate-100 flex items-center justify-center transition-colors disabled:opacity-40"
+            className="lg:hidden min-h-[38px] min-w-[36px] rounded-xl text-slate-600 hover:text-slate-950 hover:bg-slate-100 flex items-center justify-center transition-colors disabled:opacity-40"
           >
             <RefreshCw
-              className={`w-4 h-4 ${isLoadingDeals || isLoadingStores ? 'animate-spin' : ''}`}
+              className={`w-4 h-4 ${isAnyDealsLoading || isLoadingStores ? 'animate-spin' : ''}`}
             />
           </button>
           <PWAInstallButton />
@@ -695,12 +878,12 @@ const SodiFinderWorkspace: React.FC = () => {
       </header>
 
       {/* Main Content Area: Responsive Split on Desktop, Tabbed Views on Mobile */}
-      <main className="flex-1 flex flex-col lg:flex-row lg:overflow-hidden">
+      <main className="flex-1 w-full max-w-full min-w-0 flex flex-col lg:flex-row lg:overflow-hidden">
         {/* Left Panel: Deals Feed or Run List */}
         <section
           className={`${
             activeTab === 'map' ? 'hidden lg:flex' : 'flex'
-          } flex-col flex-1 lg:flex-none lg:w-[480px] xl:w-[520px] lg:border-r lg:border-slate-200 bg-[#F8F9FA] lg:overflow-y-auto pb-20 lg:pb-6`}
+          } flex-col flex-1 w-full max-w-full min-w-0 overflow-x-clip lg:flex-none lg:w-[480px] xl:w-[520px] lg:border-r lg:border-slate-200 bg-[#F8F9FA] lg:overflow-y-auto pb-20 lg:pb-6`}
         >
           {activeTab === 'list' ? (
             <RunListView
@@ -760,38 +943,115 @@ const SodiFinderWorkspace: React.FC = () => {
                       Search by ZIP Code or City
                     </button>
                   </div>
-
-                  <div className="mt-6 pt-5 border-t border-slate-100">
-                    <div className="text-xs font-medium text-slate-500 mb-2.5">
-                      Or jump straight to a sample metro area
-                    </div>
-                    <div className="grid grid-cols-3 gap-2">
-                      {QUICK_FALLBACK_CITIES.map((city) => (
-                        <button
-                          key={city.label}
-                          type="button"
-                          onClick={() => setUserCoords(city)}
-                          className="min-h-[44px] px-2.5 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:border-slate-300 hover:bg-slate-50 transition-colors whitespace-nowrap truncate"
-                        >
-                          {city.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
                 </div>
               )}
             </div>
           ) : (
             /* Active Deals Feed */
             <div className="px-4 py-4 space-y-4">
+              {/* Specific Soda Search Bar */}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (trimmedSearchQuery.length >= 2) {
+                    void fetchSpecificSodaDeals(trimmedSearchQuery, false);
+                  }
+                }}
+                className="space-y-2"
+              >
+                <div className="relative flex items-center gap-2">
+                  <div className="relative flex-1 min-w-0">
+                    <Search
+                      className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                      aria-hidden="true"
+                    />
+                    <input
+                      type="search"
+                      value={sodaSearchInput}
+                      onChange={(e) => {
+                        const next = e.target.value;
+                        setSodaSearchInput(next);
+                        if (!next.trim()) {
+                          clearSodaSearch();
+                        } else if (
+                          activeSodaSearch &&
+                          next.trim().toLowerCase() !== activeSodaSearch.toLowerCase()
+                        ) {
+                          setActiveSodaSearch(null);
+                          setSpecificSodaError(null);
+                        }
+                      }}
+                      placeholder="Search a specific soda (Dr Pepper, Sprite, Root Beer...)"
+                      aria-label="Search for a specific soda"
+                      className="w-full min-h-[46px] pl-10 pr-10 py-2.5 text-[15px] sm:text-sm text-slate-900 bg-white border border-slate-200 rounded-xl placeholder:text-slate-400 focus:outline-none focus:border-red-500 transition-colors"
+                    />
+                    {sodaSearchInput && (
+                      <button
+                        type="button"
+                        onClick={clearSodaSearch}
+                        aria-label="Clear soda search"
+                        className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 flex items-center justify-center transition-colors"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+
+                  {trimmedSearchQuery.length >= 2 && (
+                    <button
+                      type="submit"
+                      disabled={isSearchingSpecificSoda || isLoadingStores || nearbyStores.length === 0}
+                      className="min-h-[46px] px-4 rounded-xl bg-red-600 text-white text-xs font-semibold hover:bg-red-700 active:scale-[0.98] transition-all disabled:opacity-50 whitespace-nowrap shrink-0"
+                    >
+                      {isSearchingSpecificSoda ? 'Checking...' : 'Find'}
+                    </button>
+                  )}
+                </div>
+
+                {isUsingTargetedResults && activeSodaSearch && !isSearchingSpecificSoda && (
+                  <div className="flex items-center justify-between gap-2 px-1 text-xs">
+                    <span className="text-slate-600 truncate">
+                      Store deals for <strong className="text-slate-900">&ldquo;{activeSodaSearch}&rdquo;</strong>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={clearSodaSearch}
+                      className="text-red-600 font-semibold hover:text-red-700 whitespace-nowrap shrink-0"
+                    >
+                      Show all sodas
+                    </button>
+                  </div>
+                )}
+
+                {!isUsingTargetedResults &&
+                  trimmedSearchQuery.length >= 2 &&
+                  !isSearchingSpecificSoda &&
+                  nearbyStores.length > 0 &&
+                  rankedDeals.length > 0 && (
+                    <div className="flex items-center justify-between gap-2 px-1 text-xs text-slate-500">
+                      <span className="truncate">
+                        Filtering loaded deals for &ldquo;{trimmedSearchQuery}&rdquo;
+                      </span>
+                      <button
+                        type="submit"
+                        className="text-red-600 font-semibold hover:text-red-700 whitespace-nowrap shrink-0"
+                      >
+                        Check all stores
+                      </button>
+                    </div>
+                  )}
+              </form>
+
               {/* #1 Best Deal Hero Card — Single Dominant Focal Anchor */}
-              {isLoadingStores || (isLoadingDeals && !topDealRow) ? (
+              {isLoadingStores || (isAnyDealsLoading && !topDealRow) ? (
                 <div className="rounded-2xl bg-slate-900 text-white p-5 space-y-3">
                   <div className="flex items-center justify-between text-xs text-slate-400">
                     <span>
                       {isLoadingStores
                         ? `Scanning grocery stores within ${radiusMiles} mi...`
-                        : `Checking weekly 12-pack circulars at ${nearbyStores.length} nearby stores...`}
+                        : isSearchingSpecificSoda && activeSodaSearch
+                          ? `Checking ${nearbyStores.length} nearby stores for "${activeSodaSearch}" 12-packs...`
+                          : `Checking weekly 12-pack circulars at ${nearbyStores.length} nearby stores...`}
                     </span>
                   </div>
                   <div className="h-9 w-36 bg-slate-800 rounded-lg animate-pulse" />
@@ -799,25 +1059,27 @@ const SodiFinderWorkspace: React.FC = () => {
                   <div className="h-4 w-40 bg-slate-800 rounded animate-pulse" />
                 </div>
               ) : topDealRow ? (
-                <div className="rounded-2xl bg-slate-900 text-white p-5">
+                <div className="rounded-2xl bg-slate-900 text-white p-4 sm:p-5 overflow-hidden">
                   <div className="flex items-center justify-between gap-2 text-xs text-slate-300">
-                    <span className="font-semibold text-red-400">
-                      Best 12-Pack Deal Nearby
+                    <span className="font-semibold text-red-400 truncate">
+                      {trimmedSearchQuery
+                        ? `Best "${trimmedSearchQuery}" Deal Nearby`
+                        : 'Best 12-Pack Deal Nearby'}
                     </span>
-                    <span className="font-mono tabular-nums text-slate-300">
+                    <span className="font-mono tabular-nums text-slate-300 shrink-0">
                       {formatDistance(topDealRow.store.distanceMiles)} away
                     </span>
                   </div>
 
-                  <div className="mt-2.5 flex items-end justify-between gap-4">
-                    <div className="min-w-0">
-                      <div className="text-4xl font-display font-extrabold tracking-tight tabular-nums leading-none">
+                  <div className="mt-2.5 flex items-end justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="text-3xl sm:text-4xl font-display font-extrabold tracking-tight tabular-nums leading-none">
                         {formatMoney(topDealRow.deal.effectivePricePerPack)}
-                        <span className="text-sm font-sans font-medium text-slate-400 ml-1.5">
+                        <span className="text-xs sm:text-sm font-sans font-medium text-slate-400 ml-1">
                           / 12-pk
                         </span>
                       </div>
-                      <div className="mt-2 text-base font-bold text-white leading-snug">
+                      <div className="mt-2 text-base font-bold text-white leading-snug break-words">
                         {topDealRow.store.name} — {topDealRow.deal.headline}
                       </div>
                       {formatDealBreakdown(topDealRow.deal) && (
@@ -877,12 +1139,12 @@ const SodiFinderWorkspace: React.FC = () => {
               ) : null}
 
               {/* Error Notices */}
-              {(storesError || dealsError) && (
+              {(storesError || activeDealsError) && (
                 <div className="p-4 rounded-2xl bg-red-50 border border-red-200 text-red-900">
                   <div className="flex items-start gap-2.5">
                     <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
                     <div className="min-w-0 flex-1">
-                      <p className="text-xs font-semibold">{storesError || dealsError}</p>
+                      <p className="text-xs font-semibold">{storesError || activeDealsError}</p>
                       <button
                         type="button"
                         onClick={handleRefresh}
@@ -896,7 +1158,7 @@ const SodiFinderWorkspace: React.FC = () => {
               )}
 
               {/* Deal Type Filter Row (All Deals / BOGO & Free / Multi-Buy / Single Pack) */}
-              <div className="grid grid-cols-4 gap-1 p-1 bg-slate-200/75 rounded-xl">
+              <div className="grid grid-cols-4 gap-1 p-1 bg-slate-200/75 rounded-xl w-full">
                 {PROMO_FILTERS.map((pf) => {
                   const active = promoFilter === pf.id;
                   const count = promoCounts[pf.id];
@@ -905,7 +1167,7 @@ const SodiFinderWorkspace: React.FC = () => {
                       key={pf.id}
                       type="button"
                       onClick={() => setPromoFilter(pf.id)}
-                      className={`min-h-[38px] px-2 py-1.5 rounded-lg text-xs font-semibold transition-all whitespace-nowrap truncate ${
+                      className={`min-w-0 min-h-[38px] px-1 sm:px-2 py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition-all whitespace-nowrap truncate ${
                         active
                           ? 'bg-red-600 text-white shadow-xs'
                           : 'text-slate-700 hover:text-slate-950'
@@ -918,38 +1180,36 @@ const SodiFinderWorkspace: React.FC = () => {
                 })}
               </div>
 
-              {/* Brand Filter Row (Interactive Buttons) */}
-              <div className="-mx-4 px-4 overflow-x-auto no-scrollbar">
-                <div className="flex items-center gap-1.5 w-max py-0.5">
-                  {BRAND_FILTERS.map((f) => {
-                    const active = brandFilter === f.id;
-                    return (
-                      <button
-                        key={f.id}
-                        type="button"
-                        onClick={() => setBrandFilter(f.id)}
-                        className={`min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
-                          active
-                            ? 'bg-slate-900 text-white'
-                            : 'bg-white text-slate-700 border border-slate-200 hover:border-slate-300'
-                        }`}
-                      >
-                        {f.label}
-                      </button>
-                    );
-                  })}
-                </div>
+              {/* Brand Filter Grid (All visible on one screen, zero horizontal scroll) */}
+              <div className="grid grid-cols-3 gap-1.5 w-full">
+                {BRAND_FILTERS.map((f) => {
+                  const active = brandFilter === f.id;
+                  return (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setBrandFilter(f.id)}
+                      className={`min-w-0 min-h-[40px] px-2 py-2 rounded-xl text-xs font-semibold transition-all whitespace-nowrap truncate ${
+                        active
+                          ? 'bg-slate-900 text-white'
+                          : 'bg-white text-slate-700 border border-slate-200 hover:border-slate-300'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  );
+                })}
               </div>
 
               {/* Sort Segmented Bar & Result Summary */}
-              <div className="flex items-center justify-between gap-3">
-                <div className="inline-flex items-center p-1 bg-slate-200/70 rounded-xl">
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 w-full">
+                <div className="grid grid-cols-3 w-full sm:w-auto sm:inline-flex items-center p-1 bg-slate-200/70 rounded-xl">
                   {SORT_MODES.map((m) => (
                     <button
                       key={m.id}
                       type="button"
                       onClick={() => setSortMode(m.id)}
-                      className={`min-h-[34px] px-3 py-1 rounded-lg text-xs font-semibold transition-all whitespace-nowrap ${
+                      className={`min-w-0 min-h-[34px] px-2 sm:px-3 py-1 rounded-lg text-xs font-semibold transition-all whitespace-nowrap truncate ${
                         sortMode === m.id
                           ? 'bg-white text-slate-950 shadow-xs'
                           : 'text-slate-600 hover:text-slate-900'
@@ -960,13 +1220,13 @@ const SodiFinderWorkspace: React.FC = () => {
                   ))}
                 </div>
 
-                <span className="text-xs text-slate-500 font-mono tabular-nums whitespace-nowrap">
+                <span className="text-xs text-slate-500 font-mono tabular-nums whitespace-nowrap px-0.5 sm:px-0">
                   {rankedDeals.length} deals · {nearbyStores.length} stores
                 </span>
               </div>
 
               {/* Deal List Skeletons */}
-              {(isLoadingStores || isLoadingDeals) && rankedDeals.length === 0 ? (
+              {(isLoadingStores || isAnyDealsLoading) && rankedDeals.length === 0 ? (
                 <div className="space-y-3">
                   {[1, 2, 3, 4].map((n) => (
                     <div
@@ -982,22 +1242,36 @@ const SodiFinderWorkspace: React.FC = () => {
                     </div>
                   ))}
                 </div>
-              ) : rankedDeals.length === 0 && !dealsError && !storesError ? (
+              ) : rankedDeals.length === 0 && !activeDealsError && !storesError ? (
                 <div className="p-6 rounded-2xl bg-white border border-slate-200 text-center">
                   <Tag className="w-6 h-6 text-slate-400 mx-auto" aria-hidden="true" />
                   <h2 className="mt-3 text-base font-bold text-slate-900">
-                    No matching 12-pack deals found
+                    {trimmedSearchQuery
+                      ? `No "${trimmedSearchQuery}" deals matched yet`
+                      : 'No matching 12-pack deals found'}
                   </h2>
                   <p className="mt-1 text-xs text-slate-500 max-w-xs mx-auto leading-relaxed">
-                    {brandFilter !== 'all' || promoFilter !== 'all'
-                      ? 'Try switching back to All Deals and All Brands to see every nearby BOGO, multi-buy, and sale promo.'
-                      : `Try expanding your search radius beyond ${radiusMiles} miles or refreshing prices.`}
+                    {trimmedSearchQuery && !isUsingTargetedResults
+                      ? `Check nearby grocery stores specifically for 12-packs of "${trimmedSearchQuery}", or clear your search.`
+                      : brandFilter !== 'all' || promoFilter !== 'all' || trimmedSearchQuery
+                        ? 'Try clearing your search or switching back to All Deals and All Brands to see every nearby promo.'
+                        : `Try expanding your search radius beyond ${radiusMiles} miles or refreshing prices.`}
                   </p>
-                  <div className="mt-4 flex items-center justify-center gap-2">
-                    {(brandFilter !== 'all' || promoFilter !== 'all') && (
+                  <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                    {trimmedSearchQuery.length >= 2 && !isUsingTargetedResults && nearbyStores.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void fetchSpecificSodaDeals(trimmedSearchQuery, false)}
+                        className="min-h-[42px] px-4 rounded-xl bg-red-600 text-white text-xs font-semibold hover:bg-red-700"
+                      >
+                        Search Stores for &ldquo;{trimmedSearchQuery}&rdquo;
+                      </button>
+                    )}
+                    {(brandFilter !== 'all' || promoFilter !== 'all' || trimmedSearchQuery) && (
                       <button
                         type="button"
                         onClick={() => {
+                          clearSodaSearch();
                           setBrandFilter('all');
                           setPromoFilter('all');
                           setSortMode('best_price');
@@ -1032,11 +1306,11 @@ const SodiFinderWorkspace: React.FC = () => {
               ) : null}
 
               {/* Nearby Stores Without Matched Weekly Circulars */}
-              {!isLoadingDeals &&
+              {!isAnyDealsLoading &&
                 storesWithDeals.some((s) => s.deals.length === 0) && (
                   <div className="pt-2">
                     <h3 className="text-xs font-semibold text-slate-500 mb-2">
-                      {dealsError ? 'Nearby grocery stores' : 'Other nearby grocery stores'}
+                      {activeDealsError ? 'Nearby grocery stores' : 'Other nearby grocery stores'}
                     </h3>
                     <div className="bg-white border border-slate-200 rounded-2xl divide-y divide-slate-100">
                       {storesWithDeals
@@ -1067,19 +1341,19 @@ const SodiFinderWorkspace: React.FC = () => {
                 )}
 
               {/* Grounding Sources & Ad Attribution */}
-              {dealMeta && (
+              {activeDealMeta && (
                 <footer className="pt-3 pb-2 border-t border-slate-200/80 text-xs text-slate-500 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span>{dealMeta.asOfDate}</span>
+                  <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                    <span>{activeDealMeta.asOfDate}</span>
                     <span>
-                      {dealMeta.groundingLimited
+                      {activeDealMeta.groundingLimited
                         ? 'Estimated local chain pricing (live search rate-limited)'
                         : 'Prices verified via live web circulars'}
                     </span>
                   </div>
-                  {dealMeta.sources.length > 0 && (
+                  {activeDealMeta.sources.length > 0 && (
                     <div className="flex flex-wrap gap-x-3 gap-y-1">
-                      {dealMeta.sources.slice(0, 5).map((src) => (
+                      {activeDealMeta.sources.slice(0, 5).map((src) => (
                         <a
                           key={src.uri}
                           href={src.uri}
@@ -1115,7 +1389,7 @@ const SodiFinderWorkspace: React.FC = () => {
                 selectedStoreId={selectedStoreId}
                 bestOverallStoreId={bestOverallStoreId}
                 onSelectStore={(store) => setSelectedStoreId(store.id)}
-                isLoadingDeals={isLoadingDeals}
+                isLoadingDeals={isAnyDealsLoading}
               />
 
               {/* Floating Map Summary Strip on Mobile */}
@@ -1229,7 +1503,7 @@ const SodiFinderWorkspace: React.FC = () => {
       {/* Store Detail & BOGO Cost Calculator Bottom Sheet */}
       <StoreDetailSheet
         store={selectedStore}
-        sources={dealMeta?.sources ?? []}
+        sources={activeDealMeta?.sources ?? []}
         onClose={() => setSelectedStoreId(null)}
         onAddToRunList={handleAddToRunList}
         savedDealIds={savedDealIds}
